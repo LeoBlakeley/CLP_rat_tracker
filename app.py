@@ -5,13 +5,16 @@ A user-friendly tool for tracking which side of a bin a rat prefers,
 designed for Conditioned Place Preference (CPP) experiments.
 """
 
+import logging
 import os
+import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-from typing import Optional
+from typing import Optional, Tuple
 
 import cv2
+import numpy as np
 from PIL import Image, ImageTk
 
 from tracker import (
@@ -21,20 +24,21 @@ from tracker import (
     export_summary_csv,
 )
 
+logger = logging.getLogger(__name__)
+
 WINDOW_TITLE = "CLP Rat Tracker - Conditioned Place Preference"
 CANVAS_MAX_W = 800
 CANVAS_MAX_H = 500
 SIDE_A_COLOR = "#3b82f6"
 SIDE_B_COLOR = "#ef4444"
-LINE_COLOR = "#22c55e"
 
 
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(WINDOW_TITLE)
-        self.configure(bg="#1e1e2e")
         self.minsize(960, 700)
+        self.geometry("1140x800+80+60")
 
         self.video_path = None
         self.first_frame = None
@@ -54,44 +58,160 @@ class App(tk.Tk):
 
         self._build_ui()
         self._set_state("no_video")
+        self.bind("<Map>", self._on_window_mapped)
+        self.after(50, self._present_main_window)
+        logger.info("Main window created (tkinter)")
+
+    def _on_window_mapped(self, _event=None):
+        """Redraw video after the window is visible."""
+        if getattr(self, "_did_map_refresh", False):
+            return
+        self._did_map_refresh = True
+        logger.debug("Window mapped; scheduling preview refresh if video loaded")
+        self.after_idle(self._refresh_preview)
+
+    def _present_main_window(self) -> None:
+        """Bring the window forward; macOS often opens behind Terminal."""
+        self.update_idletasks()
+        try:
+            self.deiconify()
+        except tk.TclError:
+            pass
+        self.lift()
+        try:
+            self.attributes("-topmost", True)
+            self.after(150, lambda: self.attributes("-topmost", False))
+        except tk.TclError:
+            pass
+        try:
+            self.focus_force()
+        except tk.TclError:
+            try:
+                self.focus_set()
+            except tk.TclError:
+                pass
+
+    def _configure_platform_style(self, style: ttk.Style) -> Tuple[str, str]:
+        """ttk colors/fonts. On macOS, dark 'clam' + Segoe UI often paints invisible controls."""
+        if sys.platform == "darwin":
+            try:
+                style.theme_use("aqua")
+            except tk.TclError:
+                style.theme_use("clam")
+            bg = "#ececec"
+            fg = "#1a1a1a"
+            self.configure(bg=bg)
+            font_ui = ("Helvetica Neue", 12)
+            style.configure("TFrame", background=bg)
+            style.configure("TLabel", background=bg, foreground=fg, font=font_ui)
+            style.configure(
+                "Header.TLabel",
+                font=("Helvetica Neue", 18, "bold"),
+                foreground="#0f172a",
+                background=bg,
+            )
+            style.configure("TButton", font=font_ui, padding=8)
+            style.configure(
+                "Accent.TButton",
+                font=("Helvetica Neue", 13, "bold"),
+                padding=10,
+            )
+            style.configure("TLabelframe", background=bg, foreground=fg)
+            style.configure(
+                "TLabelframe.Label",
+                background=bg,
+                foreground=fg,
+                font=("Helvetica Neue", 12, "bold"),
+            )
+            return "#ffffff", "#111827"
+
+        style.theme_use("clam")
+        self.configure(bg="#1e1e2e")
+        font_ui = ("Segoe UI", 11)
+        style.configure("TFrame", background="#1e1e2e")
+        style.configure(
+            "TLabel",
+            background="#1e1e2e",
+            foreground="#cdd6f4",
+            font=font_ui,
+        )
+        style.configure(
+            "Header.TLabel",
+            font=("Segoe UI", 16, "bold"),
+            foreground="#cdd6f4",
+            background="#1e1e2e",
+        )
+        style.configure("TButton", font=font_ui, padding=8)
+        style.configure(
+            "Accent.TButton",
+            font=("Segoe UI", 11, "bold"),
+            padding=10,
+        )
+        style.configure("TLabelframe", background="#1e1e2e", foreground="#cdd6f4")
+        style.configure(
+            "TLabelframe.Label",
+            background="#1e1e2e",
+            foreground="#cdd6f4",
+            font=("Segoe UI", 11, "bold"),
+        )
+        return "#313244", "#cdd6f4"
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
         style = ttk.Style(self)
-        style.theme_use("clam")
-        style.configure("TFrame", background="#1e1e2e")
-        style.configure("TLabel", background="#1e1e2e", foreground="#cdd6f4",
-                         font=("Segoe UI", 11))
-        style.configure("Header.TLabel", font=("Segoe UI", 16, "bold"),
-                         foreground="#cdd6f4", background="#1e1e2e")
-        style.configure("TButton", font=("Segoe UI", 11), padding=8)
-        style.configure("Accent.TButton", font=("Segoe UI", 11, "bold"),
-                         padding=10)
-        style.configure("TLabelframe", background="#1e1e2e",
-                         foreground="#cdd6f4")
-        style.configure("TLabelframe.Label", background="#1e1e2e",
-                         foreground="#cdd6f4", font=("Segoe UI", 11, "bold"))
+        rt_bg, rt_fg = self._configure_platform_style(style)
+        rt_font = ("Menlo", 11) if sys.platform == "darwin" else ("Consolas", 10)
+        hint_font = (
+            ("Helvetica Neue", 12) if sys.platform == "darwin" else ("Segoe UI", 11)
+        )
 
         # Header
         header = ttk.Frame(self)
-        header.pack(fill="x", padx=16, pady=(12, 4))
+        header.pack(fill=tk.X, padx=16, pady=(12, 4))
         ttk.Label(header, text="CLP Rat Tracker",
                   style="Header.TLabel").pack(side="left")
         self.status_label = ttk.Label(header, text="No video loaded")
         self.status_label.pack(side="right")
 
-        # Main area
-        main = ttk.Frame(self)
-        main.pack(fill="both", expand=True, padx=16, pady=8)
+        # On-window instructions (not only in Terminal / log files)
+        self.hint_bar = tk.Label(
+            self,
+            text=(
+                "Instructions: (1) Click “Open Video File” on the right. "
+                "(2) Click two points on the gray preview to draw the dividing line. "
+                "Status messages also go to logs/ in this app folder."
+            ),
+            bg="#fef3c7",
+            fg="#713f12",
+            font=hint_font,
+            anchor="w",
+            padx=14,
+            pady=10,
+            wraplength=1000,
+            justify=tk.LEFT,
+        )
+        self.hint_bar.pack(side=tk.BOTTOM, fill=tk.X)
 
-        # Left: video canvas
+        # Main area (between header and hint bar)
+        main = ttk.Frame(self)
+        main.pack(fill=tk.BOTH, expand=True, padx=16, pady=8)
+
+        # Left: video preview — tk.Label + PhotoImage is reliable on macOS; Canvas+image often blanks.
         left = ttk.Frame(main)
         left.pack(side="left", fill="both", expand=True)
 
-        self.canvas = tk.Canvas(left, bg="#313244", highlightthickness=0,
-                                cursor="crosshair")
-        self.canvas.pack(fill="both", expand=True)
-        self.canvas.bind("<Button-1>", self._on_canvas_click)
+        self._video_holder = tk.Frame(left, bg="#313244")
+        self._video_holder.pack(expand=True, fill="both")
+
+        self.preview = tk.Label(
+            self._video_holder,
+            bg="#313244",
+            cursor="crosshair",
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        self.preview.pack(expand=True)
+        self.preview.bind("<Button-1>", self._on_preview_click)
 
         # Right: controls
         right = ttk.Frame(main, width=260)
@@ -192,9 +312,14 @@ class App(tk.Tk):
         res_frame.pack(fill="x", pady=(0, 8))
 
         self.result_text = tk.Text(
-            res_frame, height=8, bg="#313244", fg="#cdd6f4",
-            font=("Consolas", 10), relief="flat", state="disabled",
-            wrap="word"
+            res_frame,
+            height=8,
+            bg=rt_bg,
+            fg=rt_fg,
+            font=rt_font,
+            relief="flat",
+            state="disabled",
+            wrap="word",
         )
         self.result_text.pack(fill="x")
 
@@ -263,19 +388,26 @@ class App(tk.Tk):
         if not path:
             return
 
+        logger.info("Open video requested: %s", path)
         info = RatTracker.get_video_info(path)
         if info is None:
+            logger.error("get_video_info failed for: %s", path)
             messagebox.showerror("Error",
                                  "Cannot open this video file.\n\n"
                                  "Make sure the file is a valid video.")
             return
 
         fps, total, w, h = info
+        logger.info(
+            "Video metadata: %sx%s fps=%s frames=%s",
+            w, h, fps, total,
+        )
         self.video_path = path
         self.original_size = (w, h)
 
         frame = RatTracker.get_first_frame(path)
         if frame is None:
+            logger.error("get_first_frame returned None for: %s", path)
             messagebox.showerror("Error", "Cannot read frames from video.")
             return
 
@@ -293,82 +425,147 @@ class App(tk.Tk):
         )
 
         self._display_frame(frame)
+        self.after_idle(self._refresh_preview)
+        self.hint_bar.configure(
+            text="Video loaded. Click two points on the gray preview to draw the dividing line."
+        )
         self._set_state("video_loaded")
 
-    def _display_frame(self, frame, annotations=None):
-        """Scale and display a frame on the canvas."""
-        h, w = frame.shape[:2]
-        canvas_w = self.canvas.winfo_width() or CANVAS_MAX_W
-        canvas_h = self.canvas.winfo_height() or CANVAS_MAX_H
-        scale = min(canvas_w / w, canvas_h / h, 1.0)
-        self.scale_factor = scale
+    def _refresh_preview(self):
+        """Redraw after layout (e.g. first window map)."""
+        if self.first_frame is None:
+            return
+        self.update_idletasks()
+        self._display_frame(self.first_frame)
 
-        new_w, new_h = int(w * scale), int(h * scale)
-        resized = cv2.resize(frame, (new_w, new_h))
-        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+    @staticmethod
+    def _to_bgr_uint8(frame: np.ndarray) -> np.ndarray:
+        """Normalize OpenCV frames to 3-channel uint8 BGR for resize/display."""
+        if frame.ndim == 2:
+            bgr = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+        elif frame.shape[2] == 4:
+            bgr = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+        elif frame.shape[2] == 3:
+            bgr = frame
+        else:
+            raise ValueError(f"Unsupported frame shape {frame.shape}")
+        if bgr.dtype != np.uint8:
+            bgr = np.clip(bgr, 0, 255).astype(np.uint8)
+        return bgr
 
-        if annotations:
-            annotations(rgb, scale)
+    def _paint_preview_annotations(self, bgr: np.ndarray, scale: float) -> None:
+        """Line, first-click marker, and side labels drawn in BGR on the resized preview."""
+        if self.line_start and self.line_end:
+            p1 = (
+                int(round(self.line_start[0] * scale)),
+                int(round(self.line_start[1] * scale)),
+            )
+            p2 = (
+                int(round(self.line_end[0] * scale)),
+                int(round(self.line_end[1] * scale)),
+            )
+            cv2.line(bgr, p1, p2, (34, 197, 94), 2, cv2.LINE_AA)
+            mid_x = (p1[0] + p2[0]) // 2
+            mid_y = (p1[1] + p2[1]) // 2
+            dx = p2[0] - p1[0]
+            dy = p2[1] - p1[1]
+            length = max((dx * dx + dy * dy) ** 0.5, 1.0)
+            nx = -dy / length * 36
+            ny = dx / length * 36
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            fs = 0.55
+            t = self.side_a_label_var.get()
+            (tw, th), _ = cv2.getTextSize(t, font, fs, 1)
+            cv2.putText(
+                bgr,
+                t,
+                (int(mid_x + nx - tw // 2), int(mid_y + ny + th // 2)),
+                font,
+                fs,
+                (246, 130, 59),
+                1,
+                cv2.LINE_AA,
+            )
+            t = self.side_b_label_var.get()
+            (tw, th), _ = cv2.getTextSize(t, font, fs, 1)
+            cv2.putText(
+                bgr,
+                t,
+                (int(mid_x - nx - tw // 2), int(mid_y - ny + th // 2)),
+                font,
+                fs,
+                (68, 68, 239),
+                1,
+                cv2.LINE_AA,
+            )
+        elif len(self.line_points) == 1:
+            p = self.line_points[0]
+            cx = int(round(p[0] * scale))
+            cy = int(round(p[1] * scale))
+            cv2.circle(bgr, (cx, cy), 6, (34, 197, 94), -1, cv2.LINE_AA)
+            cv2.circle(bgr, (cx, cy), 8, (255, 255, 255), 1, cv2.LINE_AA)
 
-        img = Image.fromarray(rgb)
-        self.display_frame = ImageTk.PhotoImage(img)
-        self.canvas.delete("all")
-        self.canvas.create_image(canvas_w // 2, canvas_h // 2,
-                                 image=self.display_frame, anchor="center")
-        self._draw_overlay(scale, canvas_w, canvas_h, new_w, new_h)
+    def _display_frame(self, frame):
+        """Resize preview and show via tk.Label + PhotoImage (reliable on macOS)."""
+        self.update_idletasks()
 
-    def _draw_overlay(self, scale, canvas_w, canvas_h, img_w, img_h):
-        """Draw the dividing line and side labels on the canvas."""
-        if not self.line_start or not self.line_end:
+        try:
+            bgr = self._to_bgr_uint8(frame)
+        except Exception:
+            logger.exception("Bad video frame shape %s", getattr(frame, "shape", None))
+            raise
+
+        h, w = bgr.shape[:2]
+        if w <= 0 or h <= 0:
+            logger.error("Invalid frame dimensions: %s", bgr.shape)
             return
 
-        offset_x = (canvas_w - img_w) // 2
-        offset_y = (canvas_h - img_h) // 2
+        scale = min(CANVAS_MAX_W / w, CANVAS_MAX_H / h, 1.0)
+        self.scale_factor = scale
+        new_w = max(1, int(round(w * scale)))
+        new_h = max(1, int(round(h * scale)))
 
-        x1 = int(self.line_start[0] * scale) + offset_x
-        y1 = int(self.line_start[1] * scale) + offset_y
-        x2 = int(self.line_end[0] * scale) + offset_x
-        y2 = int(self.line_end[1] * scale) + offset_y
+        resized = cv2.resize(bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        if not self.is_tracking:
+            self._paint_preview_annotations(resized, scale)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
 
-        self.canvas.create_line(x1, y1, x2, y2, fill=LINE_COLOR,
-                                width=3, dash=(6, 4))
+        try:
+            pil = Image.fromarray(rgb, mode="RGB")
+            self.display_frame = ImageTk.PhotoImage(pil, master=self)
+            self.preview.configure(image=self.display_frame)
+            self.preview.image = self.display_frame
+        except tk.TclError:
+            logger.exception("Tk Label/PhotoImage error (display frame)")
+            raise
+        except Exception:
+            logger.exception("Failed to show frame on preview label")
+            raise
 
-        mid_x = (x1 + x2) // 2
-        mid_y = (y1 + y2) // 2
-        dx = x2 - x1
-        dy = y2 - y1
-        length = max((dx**2 + dy**2) ** 0.5, 1)
-        nx = -dy / length * 30
-        ny = dx / length * 30
-
-        self.canvas.create_text(
-            mid_x + nx, mid_y + ny,
-            text=self.side_a_label_var.get(), fill=SIDE_A_COLOR,
-            font=("Segoe UI", 14, "bold")
-        )
-        self.canvas.create_text(
-            mid_x - nx, mid_y - ny,
-            text=self.side_b_label_var.get(), fill=SIDE_B_COLOR,
-            font=("Segoe UI", 14, "bold")
+        pw = int(self.preview.winfo_width())
+        ph = int(self.preview.winfo_height())
+        logger.info(
+            "Frame displayed: video=%sx%s scaled=%sx%s label_winfo=%sx%s scale=%.4f",
+            w,
+            h,
+            new_w,
+            new_h,
+            pw,
+            ph,
+            scale,
         )
 
     # --------------------------------------------------- Line drawing
-    def _on_canvas_click(self, event):
+    def _on_preview_click(self, event):
         if self.first_frame is None or self.is_tracking:
             return
         if len(self.line_points) >= 2:
             return
 
-        canvas_w = self.canvas.winfo_width()
-        canvas_h = self.canvas.winfo_height()
         h, w = self.first_frame.shape[:2]
         scale = self.scale_factor
-        img_w, img_h = int(w * scale), int(h * scale)
-        offset_x = (canvas_w - img_w) // 2
-        offset_y = (canvas_h - img_h) // 2
-
-        orig_x = int((event.x - offset_x) / scale)
-        orig_y = int((event.y - offset_y) / scale)
+        orig_x = int(round(event.x / scale))
+        orig_y = int(round(event.y / scale))
 
         if orig_x < 0 or orig_y < 0 or orig_x >= w or orig_y >= h:
             return
@@ -380,10 +577,6 @@ class App(tk.Tk):
                 text="Click second point to complete the line"
             )
             self._display_frame(self.first_frame)
-            sx = int(orig_x * scale) + (canvas_w - img_w) // 2
-            sy = int(orig_y * scale) + (canvas_h - img_h) // 2
-            self.canvas.create_oval(sx - 5, sy - 5, sx + 5, sy + 5,
-                                    fill=LINE_COLOR, outline="white")
 
         elif len(self.line_points) == 2:
             self.line_start = self.line_points[0]
@@ -404,6 +597,14 @@ class App(tk.Tk):
         if not self.video_path or not self.line_start:
             return
 
+        logger.info(
+            "Start tracking: video=%s line=%s->%s sensitivity=%s min_area=%s",
+            self.video_path,
+            self.line_start,
+            self.line_end,
+            self.sensitivity_var.get(),
+            self.min_area_var.get(),
+        )
         self.is_tracking = True
         self._set_state("tracking")
         self.progress["value"] = 0
@@ -428,6 +629,7 @@ class App(tk.Tk):
             )
             self.after(0, self._on_tracking_done, result)
         except Exception as e:
+            logger.exception("Tracking worker failed")
             self.after(0, self._on_tracking_error, str(e))
 
     def _on_progress(self, fraction):
@@ -467,6 +669,7 @@ class App(tk.Tk):
     def _on_tracking_error(self, error_msg):
         self.is_tracking = False
         self._set_state("line_drawn")
+        logger.error("Tracking error (UI): %s", error_msg)
         messagebox.showerror("Tracking Error", f"An error occurred:\n{error_msg}")
 
     def _cancel_tracking(self):
